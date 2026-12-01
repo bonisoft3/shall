@@ -1,4 +1,5 @@
 [settings]
+disable_backends = ["aqua"]
 locked = true
 lockfile = true
 experimental = true
@@ -13,6 +14,17 @@ aqua.minisign = false
 
 [tools]
 "github:nushell/nushell" = "0.116.1"
-"aqua:ollama/ollama" = "0.18.3"
 node = "26.11.1"
 "github:pnpm/pnpm" = "10.32.1"
+
+[tools."github:ollama/ollama"]
+version = "0.18.3"
+
+[tools."github:ollama/ollama".platforms]
+linux-arm64 = { asset_pattern = "ollama-linux-arm64.tar.zst" }
+linux-arm64-musl = { asset_pattern = "ollama-linux-arm64.tar.zst" }
+linux-x64 = { asset_pattern = "ollama-linux-amd64.tar.zst" }
+linux-x64-musl = { asset_pattern = "ollama-linux-amd64.tar.zst" }
+macos-arm64 = { asset_pattern = "ollama-darwin.tgz" }
+macos-x64 = { asset_pattern = "ollama-darwin.tgz" }
+windows-x64 = { asset_pattern = "ollama-windows-amd64.zip" }
