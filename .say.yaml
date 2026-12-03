@@ -1,6 +1,6 @@
 say:
   build:
-    do: 'glob *.nu | each { |f| nu -c $"source ($f)" }'
+    do: 'glob *.nu | each { |f| nu -c $"source (($f | to nuon))" }'
   test:
     do: "nu shall.test.nu"
   lint:

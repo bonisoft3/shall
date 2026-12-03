@@ -109,7 +109,7 @@ export def history_read [] {
     | lines
     | where {|l| ($l | str trim) != "" }
     | each {|l| try { $l | from json } catch { null } }
-    | where {|r| $r != null }
+    | where {|r| ($r != null) and (($r | describe -d).type == "record") }
 }
 
 export def history_mark_executed [id: string] {
@@ -123,7 +123,7 @@ export def history_mark_executed [id: string] {
           $line
         } else {
           let r = try { $line | from json } catch { null }
-          if $r == null {
+          if ($r == null) or (($r | describe -d).type != "record") {
             $line
           } else if (($r.id? | default "") == $id) {
             ($r | upsert executed true | to json --raw)
@@ -150,8 +150,9 @@ export def history_trim [] {
 # for commands the user has consistently approved.
 export def history_load_examples [] {
   history_read
-    | where ai_decision == "ask"
-    | where executed == true
+    | where ($it.ai_decision? == "ask")
+    | where ($it.executed? == true)
+    | where (($it.command? | default "") != "")
     | reverse
     | uniq-by command
     | first $MAX_INJECTED_EXAMPLES
@@ -169,6 +170,9 @@ def main [] {
   }
 
   let input = open --raw /dev/stdin | from json
+  if ($input == null) or (($input | describe -d).type != "record") {
+    return (make_decision "ask" "invalid hook payload")
+  }
   let event = $input.hook_event_name? | default "PreToolUse"
 
   # --- PostToolUse: a tool we previously gated has just completed.
@@ -186,7 +190,13 @@ def main [] {
     return (make_decision "allow" $"($tool_name) is not Bash")
   }
 
-  let command = $input.tool_input.command? | default ""
+  if ("tool_input" not-in ($input | columns)) or ($input.tool_input == null) or (($input.tool_input | describe -d).type != "record") {
+    return (make_decision "ask" "invalid Bash tool_input")
+  }
+  if ("command" not-in ($input.tool_input | columns)) or ($input.tool_input.command == null) or (($input.tool_input.command | describe) != "string") {
+    return (make_decision "ask" "invalid Bash command")
+  }
+  let command = $input.tool_input.command
   let cwd = $input.cwd? | default ($env.PWD? | default "/tmp")
   let tool_use_id = $input.tool_use_id? | default ""
 
@@ -200,25 +210,67 @@ def main [] {
   let fallback = ($env.SHALL_FALLBACK? | default "true") == "true"
   let examples = try { history_load_examples } catch { [] }
   let prompt = gate_prompt $command $cwd $examples
+  let verdict = (classify_with_providers $prompt $provider $fallback {|p| gemini_classify $p } {|p| ollama_classify $p })
+  decide_verdict $verdict $command $cwd $tool_use_id
+}
 
-  let verdict = if $provider == "gemini" {
-    let result = gemini_classify $prompt
+export def parse_verdict [raw: any, provider: string] {
+  if ($raw == null) or (($raw | describe) != "string") {
+    print -e $"shall: non-string ($provider) payload"
+    return null
+  }
+  let verdict = try { $raw | from json } catch {
+    print -e $"shall: unparseable ($provider) response"
+    return null
+  }
+  if ($verdict == null) or (($verdict | describe -d).type != "record") {
+    print -e $"shall: non-record ($provider) response"
+    return null
+  }
+  if ($verdict.decision? != null) and (($verdict.decision | describe) != "string") {
+    print -e $"shall: non-string ($provider) decision"
+    return null
+  }
+  if ($verdict.reason? != null) and (($verdict.reason | describe) != "string") {
+    print -e $"shall: non-string ($provider) reason"
+    return null
+  }
+  $verdict
+}
+
+export def classify_with_providers [
+  prompt: string,
+  provider: string,
+  fallback: bool,
+  gemini_fn: closure,
+  ollama_fn: closure
+] {
+  if $provider == "gemini" {
+    let result = (do $gemini_fn $prompt)
     if $result == null and $fallback {
       print -e "shall: gemini failed, falling back to ollama"
-      ollama_classify $prompt
+      do $ollama_fn $prompt
     } else {
       $result
     }
   } else {
-    ollama_classify $prompt
+    do $ollama_fn $prompt
   }
+}
 
-  if $verdict == null {
+export def decide_verdict [verdict: any, command: string, cwd: string, tool_use_id: string] {
+  if ($verdict == null) or (($verdict | describe -d).type != "record") {
+    return (make_decision "ask" "all providers failed")
+  }
+  if ($verdict.decision? != null) and (($verdict.decision | describe) != "string") {
+    return (make_decision "ask" "all providers failed")
+  }
+  if ($verdict.reason? != null) and (($verdict.reason | describe) != "string") {
     return (make_decision "ask" "all providers failed")
   }
 
-  let raw_decision = $verdict.decision? | default "ask"
-  let reason = $verdict.reason? | default "no reason provided"
+  let raw_decision = ($verdict.decision? | default "ask")
+  let reason = ($verdict.reason? | default "no reason provided")
 
   let final_decision = if $raw_decision not-in ["allow" "deny" "ask"] {
     "ask"
@@ -304,10 +356,7 @@ def gemini_classify [prompt: string] {
     return null
   }
 
-  try { $text | from json } catch {
-    print -e "shall: unparseable gemini response"
-    null
-  }
+  parse_verdict $text "gemini"
 }
 
 # --- Ollama provider ---
@@ -337,10 +386,15 @@ def ollama_classify [prompt: string] {
     return null
   }
 
-  try { $response.message.content | from json } catch {
-    print -e "shall: unparseable ollama response"
-    null
+  let content = try { $response.message.content } catch {
+    print -e "shall: ollama returned no content"
+    return null
   }
+  if ($content == null) or (($content | describe) != "string") {
+    print -e "shall: non-string ollama message content"
+    return null
+  }
+  parse_verdict $content "ollama"
 }
 
 def ensure_ollama [url: string] {
